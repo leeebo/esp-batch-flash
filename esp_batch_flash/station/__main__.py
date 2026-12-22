@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import delivery
+from . import delivery, review
 from .engine import Station
 
 
@@ -89,7 +89,13 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve").add_argument("--socket", action="store_true")
     sub.add_parser("ui").add_argument("--connect", action="store_true")
-    sub.add_parser("preview").add_argument("path", type=Path)
+    preview = sub.add_parser("preview")
+    preview.add_argument("path", type=Path)
+    preview.add_argument("--against", type=Path)
+    legacy = sub.add_parser("legacy-check")
+    legacy.add_argument("path", type=Path)
+    for key in ("digest", "target", "board"):
+        legacy.add_argument("--" + key, required=True)
     example = sub.add_parser("example")
     example.add_argument("output", type=Path)
     example.add_argument("--ces", action="store_true")
@@ -106,8 +112,29 @@ def main():
             from .ui import launch
 
             return launch(args.root, args.parallel, args.connect)
+        if args.command == "legacy-check":
+            print(
+                json.dumps(
+                    review.legacy_check(
+                        delivery.read(args.path), args.digest, args.target, args.board
+                    ),
+                    indent=2,
+                )
+            )
+            return
         if args.command == "preview":
             raw = delivery.read(args.path)
+            if args.against:
+                print(
+                    json.dumps(
+                        review.compare(
+                            delivery.inspect(raw),
+                            delivery.inspect(delivery.read(args.against)),
+                        ),
+                        indent=2,
+                    )
+                )
+                return
         else:
             if args.command == "example":
                 raw = delivery.example(args.version, ces=args.ces)

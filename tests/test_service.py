@@ -135,9 +135,19 @@ def test_desktop_roundtrip(tmp_path, monkeypatch):
             next(
                 w for w in wizard.winfo_children() if w.winfo_class() == "Button"
             ).invoke()
-        with patch("tkinter.filedialog.askopenfilename", return_value=out), patch(
-            "tkinter.messagebox.askokcancel", return_value=True
-        ):
+
+        def accept_candidate():
+            dialog = next(
+                w for w in root.winfo_children() if isinstance(w, tk.Toplevel)
+            )
+            next(
+                w
+                for w in dialog.winfo_children()
+                if w.winfo_class() == "Button" and "导入候选" in w["text"]
+            ).invoke()
+
+        root.after(250, accept_candidate)
+        with patch("tkinter.filedialog.askopenfilename", return_value=out):
             app.import_file()
         assert app.data["packages"][0]["version"] == "3.0.0"
     finally:

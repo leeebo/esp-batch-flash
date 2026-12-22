@@ -8,6 +8,7 @@ import tkinter as tk
 import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter.scrolledtext import ScrolledText
 
 from . import delivery
 
@@ -21,6 +22,8 @@ FAULTS = {
     "回读失败": "verify",
     "超时": "timeout",
     "身份变化": "identity",
+    "拓扑变化": "moved",
+    "多重枚举": "ambiguous",
     "非空片": "occupied",
     "安全保护": "protected",
     "传感器": "sensor",
@@ -30,6 +33,21 @@ FAULTS = {
     "静止画面": "static",
     "JPEG 回退": "jpeg",
     "资源损坏": "resource",
+}
+
+
+STAGES = {
+    "reserved": "预留",
+    "rom": "定位 ROM",
+    "preflight": "身份核对",
+    "write": "模拟写入",
+    "check_resources": "固件锁定",
+    "readback": "回读",
+    "enumerate": "应用重枚举",
+    "resources": "资源核验",
+    "runtime": "运行自检",
+    "uvc": "合成画面",
+    "done": "完成",
 }
 
 
@@ -255,6 +273,7 @@ class Desktop:
         grid = tk.Frame(parent, bg=BG)
         grid.pack(fill="both", expand=True)
         self.cards = {}
+        self.observations = {}
         for i in range(8):
             key = f"S{i + 1}"
             grid.grid_columnconfigure(i % 4, weight=1, uniform="slot")
@@ -266,8 +285,17 @@ class Desktop:
             label(top, key, 15, INK, True).pack(side="left")
             code = label(top, "空闲", 10, MUTED, True)
             code.pack(side="right")
-            desc = label(frame, "", 9, MUTED, anchor="w", justify="left")
-            desc.pack(fill="both", expand=True)
+            middle = tk.Frame(frame, bg="white")
+            middle.pack(fill="both", expand=True)
+            desc = label(middle, "", 9, MUTED, anchor="w", justify="left")
+            desc.pack(side="left", fill="both", expand=True)
+            image = label(middle)
+            image.pack(side="right")
+            step = label(frame, "", 9, ACCENT, anchor="w")
+            step.pack(fill="x")
+            meter = ttk.Progressbar(frame, maximum=100, length=150)
+            meter.pack(fill="x", pady=(2, 6))
+            self.observations[key] = (meter, step, image)
             action = button(frame, "插入", lambda k=key: self.slot(k))
             action.pack(side="left")
             retry = button(frame, "重试", lambda k=key: self.retry(k), True)
@@ -279,6 +307,8 @@ class Desktop:
         for title, fn in [
             ("工程组包", self.wizard),
             ("预览与导入", self.import_file),
+            ("版本差异", self.compare),
+            ("旧包试运行", self.legacy_check),
             ("原样导出", self.save),
             ("单台试产", self.pilot),
             ("审批候选", lambda: self.change("approve")),
@@ -303,7 +333,7 @@ class Desktop:
                 "digest": "交付 SHA-256",
             },
         )
-        self.packages.bind("<Double-1>", lambda e: self.detail(self.package()))
+        self.packages.bind("<Double-1>", lambda e: self.compare())
 
     def archive(self, history, events):
         row = bar(history)
@@ -357,7 +387,14 @@ class Desktop:
         )
 
     def detail(self, row):
-        messagebox.showinfo("详细记录", json.dumps(row, indent=2, ensure_ascii=False))
+        dialog = tk.Toplevel(self.root)
+        dialog.title("详细记录")
+        text = ScrolledText(
+            dialog, width=82, height=26, font=(FONT, 10), wrap="word", padx=14, pady=12
+        )
+        text.pack(fill="both", expand=True)
+        text.insert("end", json.dumps(row, indent=2, ensure_ascii=False))
+        text.configure(state="disabled")
 
     def history(self):
         self.records = self.call("history", query=self.search.get())
@@ -393,6 +430,15 @@ class Desktop:
             desc["text"] = (
                 f"{item['mac']}\nSN  {item['sn'] or '—'}" if item else "等待模拟设备"
             )
+            meter, step, image = self.observations[key]
+            percent = item.get("percent", 0)
+            meter["value"] = percent
+            step["text"] = f"{STAGES.get(item.get('stage'), '等待')}   {percent}%"
+            png = item.get("preview")
+            if png != getattr(image, "data", None):
+                image.data = png
+                image.thumbnail = tk.PhotoImage(data=png, format="png") if png else None
+                image.configure(image=image.thumbnail or "")
             action["text"] = "拔出" if item else "插入"
             retry["state"] = (
                 "normal"
@@ -525,18 +571,126 @@ class Desktop:
         if path:
             self.call("export_package", target=self.package()["target"], path=path)
 
+    def compare(self):
+        info = self.call("compare", target=self.package()["target"])
+        self.review_dialog(info)
+
+    def legacy_check(self):
+        row = self.package()
+        expected = simpledialog.askstring(
+            "旧包离线试运行", "从独立发布记录输入完整交付 SHA-256"
+        )
+        if not expected:
+            return
+        if messagebox.askokcancel(
+            "仅内存回读，禁止工位执行",
+            f"核对板型 {row['board']} 和目标摘要\n{row['target']}",
+        ):
+            result = self.call(
+                "legacy_check",
+                target=row["target"],
+                digest=expected,
+                board=row["board"],
+            )
+            self.detail(result)
+
+    def review_dialog(self, info, confirm=False):
+        diff = info["diff"]
+        dialog = tk.Toplevel(self.root, bg=BG, padx=16, pady=16)
+        dialog.title("版本核对")
+        status = (
+            "旧包 · 仅归档"
+            if info["legacy"]
+            else ("允许仿真审批" if info["supported"] else "缺少适配能力 · 仅归档")
+        )
+        label(
+            dialog, info["manifest"]["board"] + "    /    " + status, 14, INK, True
+        ).pack(anchor="w")
+        body = ScrolledText(
+            dialog,
+            width=88,
+            height=23,
+            wrap="word",
+            font=(FONT, 10),
+            relief="flat",
+            padx=12,
+            pady=8,
+        )
+        body.pack(fill="both", expand=True, pady=10)
+        body.tag_configure("title", foreground=ACCENT, font=(FONT, 11, "bold"))
+
+        def section(name, content):
+            body.insert("end", name + "\n", "title")
+            body.insert("end", content + "\n\n")
+
+        def fmt(value):
+            return json.dumps(value, ensure_ascii=False) if value is not None else "—"
+
+        for key, title in (("candidate", "候选版本"), ("current", "当前版本")):
+            item = diff[key]
+            section(
+                title,
+                (
+                    "交付版本  "
+                    + str(item["version"])
+                    + "    固件  "
+                    + fmt(item["firmware"])
+                    + "\n交付  "
+                    + item["digest"]
+                    + "\n目标  "
+                    + item["target"]
+                    + "\n基础  "
+                    + str(item["base"] or "—")
+                    + "\n流程  "
+                    + item["mode"]
+                    + "  /  "
+                    + item["adapter"]
+                    + "  /  API "
+                    + str(item["api"])
+                    + "\nCES  "
+                    + fmt(item["ces"])
+                )
+                if item
+                else "未选择当前版本",
+            )
+        for key, title in (("images", "镜像"), ("resources", "资源")):
+            section(
+                title + "差异 · " + str(len(diff[key])),
+                "\n".join(
+                    f"{pair['name']}\n原  {fmt(pair['before'])}\n新  {fmt(pair['after'])}"
+                    for pair in diff[key]
+                )
+                or "无变化",
+            )
+        section(
+            "测试配置 · " + ("已变化" if diff["tests_changed"] else "无变化"),
+            "原  "
+            + fmt(diff["current"].get("tests"))
+            + "\n新  "
+            + fmt(diff["candidate"]["tests"]),
+        )
+        section("变更说明", info["notes"])
+        body.configure(state="disabled")
+        accepted = tk.BooleanVar(value=False)
+
+        def accept():
+            accepted.set(True)
+            dialog.destroy()
+
+        if confirm:
+            button(dialog, "已核对独立发布记录，导入候选", accept, True).pack(
+                side="right"
+            )
+        button(dialog, "关闭", dialog.destroy).pack(side="left")
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return accepted.get()
+
     def import_file(self):
         path = filedialog.askopenfilename(filetypes=[("ZIP", "*.zip")])
         if path:
-            info = delivery.inspect(delivery.read(path)).preview()
-            preview = {k: v for k, v in info.items() if k not in ("chain", "manifest")}
-            preview["board"] = info["manifest"]["board"]
-            for key in ("mode", "project", "chip", "firmware", "base", "checks"):
-                preview[key] = info["manifest"].get(key)
-            if messagebox.askokcancel(
-                "核对独立发布记录后导入",
-                json.dumps(preview, ensure_ascii=False, indent=2),
-            ):
+            info = self.call("preview", path=path)
+            if self.review_dialog(info, True):
                 self.call("import", path=path, digest=info["digest"])
                 self.update()
 

@@ -213,6 +213,7 @@ class Delivery:
             "notes": self.release.get("notes", ""),
             "manifest": m,
             "chain": [digest(p) for p, _ in self.chain],
+            "legacy": m["format"] in vision.PACKAGES,
             "adapter": m.get("adapter", "esp-vision"),
             "api": m.get("api"),
             "tests": m["tests"],

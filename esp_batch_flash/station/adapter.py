@@ -3,7 +3,7 @@
 from .delivery import PACKAGE, digest, inspect_package, read_zip, require
 
 
-def program(transport, package, identity, previous=None):
+def program(transport, package, identity, previous=None, step=None):
     """Operate on a caller-provided fixture, never discover a device.
 
     The fixture owns topology, chip detection and storage. No reset, erase-all,
@@ -40,11 +40,15 @@ def program(transport, package, identity, previous=None):
             )
     else:
         require(manifest["base"] is None and transport.blank(), "NOT_BLANK")
+    if step:
+        step("check_resources" if manifest.get("mode") == "resources" else "write", 35)
     for item in manifest["images"]:
         if previous and item["role"] not in ("merged", "app"):
             continue
         if manifest.get("mode") != "resources":
             transport.write(item["offset"], files[item["path"]])
+    if step:
+        step("readback", 50)
     for item in manifest["images"]:
         require(
             digest(transport.read(item["offset"], item["bytes"])) == item["sha256"],
@@ -60,6 +64,9 @@ class Synthetic:
             "mac": mac,
             "chip": manifest["chip"],
             "capacity": manifest["flashBytes"],
+            "psram": 8 * 1024**2
+            if manifest["adapter"] == "vision-simulation"
+            else None,
             "unprotected": fault != "protected",
             "revision": manifest["revision"][0],
         }

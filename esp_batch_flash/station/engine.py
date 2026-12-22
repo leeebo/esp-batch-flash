@@ -7,8 +7,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import delivery, report
+from . import delivery, report, review
 from .delivery import label, require
+from .fixture import Fixture
 from .simulation import VISION_FAULTS, simulate
 from .store import Store, now
 
@@ -21,10 +22,13 @@ ADMIN = {
     "close_lot",
     "export_package",
     "snapshot",
+    "preview",
+    "legacy_check",
     "pilot",
 }
 OPERATOR = {
     "state",
+    "compare",
     "arm",
     "pause",
     "insert",
@@ -46,12 +50,15 @@ FAULTS = (
     "identity",
     "protected",
     "occupied",
+    "ambiguous",
+    "moved",
 ) + VISION_FAULTS
 
 
 class Station:
-    def __init__(self, root, admin_key=None, parallel=8, delay=2.0):
+    def __init__(self, root, admin_key=None, parallel=8, delay=2.0, fixture=None):
         require(1 <= parallel <= 8)
+        self.fixture = fixture or Fixture()
         self.store = Store(root)
         self.db = self.store.db
         self.lock = threading.RLock()
@@ -216,6 +223,26 @@ class Station:
     def _command(self, op, args):
         if op == "state":
             return self.state()
+        if op in {"preview", "compare"}:
+            if op == "preview":
+                bundle = delivery.inspect(delivery.read(args["path"]))
+            else:
+                _, bundle = self.store.load(args["target"])
+            info = bundle.preview()
+            m = info["manifest"]
+            selected = self.store.one(
+                "SELECT target FROM selections WHERE board=? AND project=?",
+                m["board"],
+                m.get("project", "esp-vision"),
+            )
+            current = self.store.load(selected["target"])[1] if selected else None
+            info["diff"] = review.compare(bundle, current)
+            return info
+        if op == "legacy_check":
+            row, _ = self.store.load(args["target"])
+            return review.legacy_check(
+                row["raw"], args["digest"], args["target"], args["board"]
+            )
         if op == "login":
             require(
                 self.key
@@ -501,6 +528,13 @@ class Station:
                 ):
                     continue
                 mac, sn = item["mac"], item["sn"]
+                try:
+                    binding = self.fixture.bind(
+                        slot, mac, self.package.chain[-1][1], item["fault"]
+                    )
+                except ValueError as exc:
+                    self.block(slot, str(exc))
+                    continue
                 self.db.execute(
                     "INSERT OR IGNORE INTO units VALUES(?,?)", (mac, sn or None)
                 )
@@ -511,15 +545,42 @@ class Station:
                 self.store.event(
                     "RUNNING", self.operator, self.current, slot, mac, sn, run
                 )
+                self.store.reserve_trace(run, binding.topology, self.package)
                 row = self.store.one("SELECT * FROM runs WHERE id=?", run)
             self.running[slot] = row
-            item.update(code="RUNNING", run=run, stop=threading.Event())
-            self.pool.submit(self.worker, slot, item, self.package)
+            item.update(
+                code="RUNNING",
+                run=run,
+                stop=threading.Event(),
+                stage="reserved",
+                percent=0,
+                preview=None,
+            )
+            self.pool.submit(self.worker, slot, item, self.package, binding)
 
-    def worker(self, slot, item, package):
+    def worker(self, slot, item, package, binding):
+        trace = {}
+        steps = []
+
+        def progress(stage, percent, preview=None, **observation):
+            with self.lock:
+                require(not item["stop"].is_set(), "DETACHED")
+                trace.update(observation)
+                if not steps or steps[-1] != stage:
+                    steps.append(stage)
+                item.update(stage=stage, percent=percent)
+                if preview is not None:
+                    item["preview"] = preview
+
         try:
             code, metrics = simulate(
-                package, item["mac"], item["fault"], item["stop"], self.delay
+                package,
+                item["mac"],
+                item["fault"],
+                item["stop"],
+                self.delay,
+                progress,
+                binding,
             )
         except ValueError as exc:
             code, metrics = str(exc), {}
@@ -529,7 +590,11 @@ class Station:
             if item["stop"].is_set():
                 code = "DETACHED"
             with self.db:
+                trace["stages"] = " > ".join(steps + [code])
+                self.store.record_trace(item["run"], trace)
                 self.store.finish(self.running[slot], code, json.dumps(metrics))
+            if code == "PASS":
+                item.update(percent=100, stage="done")
             item["code"] = code
             del self.running[slot]
             self.schedule()

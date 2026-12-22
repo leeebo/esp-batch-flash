@@ -45,7 +45,7 @@ def available():
     return find_spec("PIL") is not None
 
 
-def assess_mjpeg(raw, size, count, changes, limit):
+def assess_mjpeg(raw, size, count, changes, limit, decoded=None):
     """Decode concatenated JPEGs. Compare decoded pixels, not container metadata."""
     from io import BytesIO
 
@@ -68,7 +68,10 @@ def assess_mjpeg(raw, size, count, changes, limit):
         with Image.open(BytesIO(jpeg), formats=("JPEG",)) as frame:
             if frame.size != size:
                 raise ValueError("FRAME_GEOMETRY")
-            pixels = frame.convert("RGB").tobytes()
+            image = frame.convert("RGB")
+            pixels = image.tobytes()
+            if decoded:
+                decoded(image)
         if previous is not None and previous != pixels:
             different += 1
         previous = pixels
@@ -81,11 +84,32 @@ def assess_mjpeg(raw, size, count, changes, limit):
 def frames(size, count, static=False):
     from io import BytesIO
 
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
     stream = BytesIO()
     for i in range(count):
         frame = Image.new("RGB", size, (15, 115, 10 if static else (10 + 47 * i) % 256))
+        draw = ImageDraw.Draw(frame)
+        width, height = size
+        for idx, color in enumerate(
+            (
+                "#e6e9ec",
+                "#f8c555",
+                "#4cbec7",
+                "#0b7866",
+                "#d66ba0",
+                "#e66442",
+                "#253f78",
+            )
+        ):
+            draw.rectangle(
+                (idx * width // 7, 0, (idx + 1) * width // 7, height // 2), fill=color
+            )
+        x = width // 5 if static else width * (1 + (i % 4)) // 5
+        draw.ellipse(
+            (x - height // 8, height * 5 // 8, x + height // 8, height * 7 // 8),
+            fill="white",
+        )
         frame.save(stream, "JPEG")
     return stream.getvalue()
 
@@ -132,7 +156,7 @@ def deploy(before, target, existing, free, writable=True):
     ]
 
 
-def exercise(fault, checks=None):
+def exercise(fault, checks=None, preview=None):
     """Synthetic CES acceptance profile, isolated from any host camera or serial stack."""
     from .delivery import digest
 
@@ -159,12 +183,28 @@ def exercise(fault, checks=None):
         {"evMuxVersion": 4, "sensor": "virtual"},
     )
     checks = checks or {"frames": 4, "changes": 2, "maxBytes": 49152}
+
+    def thumbnail(image):
+        from base64 import b64encode
+        from io import BytesIO
+
+        image.thumbnail((96, 72))
+        stream = BytesIO()
+        image.save(stream, "PNG")
+        # Only a decoded still from the current configuration is handed to the UI.
+        preview(b64encode(stream.getvalue()).decode("ascii"), len(results))
+
     results = []
     for size in ((320, 240), (640, 480)):
         for rate in (10, 20, 30):
             raw = frames(size, checks["frames"], static=fault == "static")
             metrics = assess_mjpeg(
-                raw, size, checks["frames"], checks["changes"], checks["maxBytes"]
+                raw,
+                size,
+                checks["frames"],
+                checks["changes"],
+                checks["maxBytes"],
+                decoded=thumbnail if preview else None,
             )
             results.append(dict(size=size, fps=rate, **metrics))
     return results

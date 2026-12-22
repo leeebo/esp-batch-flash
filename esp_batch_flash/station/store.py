@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS runs(
 CREATE INDEX IF NOT EXISTS by_unit ON runs(mac,id);
 CREATE INDEX IF NOT EXISTS by_lot ON runs(lot,code);
 CREATE UNIQUE INDEX IF NOT EXISTS passed ON runs(lot,mac) WHERE code='PASS';
+CREATE TABLE IF NOT EXISTS observations(
+ run INTEGER PRIMARY KEY,topology TEXT,rom_port TEXT,app_port TEXT,firmware_before TEXT,
+ firmware_target TEXT,firmware_after TEXT,chip TEXT,revision INTEGER,flash_bytes INTEGER,
+ psram_bytes INTEGER,tests TEXT,stages TEXT);
 CREATE TABLE IF NOT EXISTS issues(
  run INTEGER PRIMARY KEY, mac TEXT, state TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS events(
@@ -50,7 +54,7 @@ class Store:
         )
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
+        self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
         with self.db:
             for row in self.rows("SELECT * FROM runs WHERE code='RUNNING'"):
                 self.finish(row, "INTERRUPTED")
@@ -67,6 +71,48 @@ class Store:
         self.db.execute(
             "INSERT INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?)",
             (now(), lot, slot, mac, sn, operator, code, run, detail),
+        )
+
+    def reserve_trace(self, run, topology, bundle):
+        _, manifest = bundle.chain[-1]
+        previous = (
+            bundle.chain[-2][1]["firmware"]["version"]
+            if len(bundle.chain) > 1
+            else "blank"
+        )
+        tests = ["identity", "readback", "enumeration"]
+        if manifest["resources"]:
+            tests.append("resources")
+        if manifest["adapter"] == "vision-simulation":
+            tests.extend(["PSRAM", "sensor", "EV-MUX", "Mikan", "MJPEG"])
+        self.db.execute(
+            """INSERT INTO observations(run,topology,firmware_before,firmware_target,tests)
+                         VALUES(?,?,?,?,?)""",
+            (
+                run,
+                topology,
+                previous,
+                manifest["firmware"]["version"],
+                ", ".join(tests),
+            ),
+        )
+
+    def record_trace(self, run, trace):
+        # Explicit columns keep preview pixels out of storage and exports.
+        fields = (
+            "rom_port",
+            "app_port",
+            "firmware_after",
+            "chip",
+            "revision",
+            "flash_bytes",
+            "psram_bytes",
+            "stages",
+        )
+        self.db.execute(
+            """UPDATE observations SET rom_port=?,app_port=?,firmware_after=?,chip=?,
+                        revision=?,flash_bytes=?,psram_bytes=?,stages=? WHERE run=?""",
+            [trace.get(k) for k in fields] + [run],
         )
 
     def finish(self, row, code, detail=""):
@@ -170,8 +216,10 @@ class Store:
 
     def history(self, lot="", query="", offset=0, limit=None):
         runs = self.rows(
-            """SELECT r.*,l.version,l.target,l.digest,i.state,i.note
-          FROM runs r JOIN lots l ON r.lot=l.lot LEFT JOIN issues i ON i.run=r.id
+            """SELECT r.*,l.version,l.target,l.digest,i.state,i.note,l.board,
+          o.topology,o.rom_port,o.app_port,o.firmware_before,o.firmware_target,o.firmware_after,
+          o.chip,o.revision,o.flash_bytes,o.psram_bytes,o.tests,o.stages
+          FROM runs r JOIN lots l ON r.lot=l.lot LEFT JOIN issues i ON i.run=r.id LEFT JOIN observations o ON o.run=r.id
           WHERE (?='' OR r.lot=?) ORDER BY r.id DESC""",
             (lot, lot),
         )

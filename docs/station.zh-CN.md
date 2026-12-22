@@ -84,6 +84,32 @@ esp-batch-station pack recipe.json lab.zip
 - 随包的 `esp_batch_flash/station/formats/` 提供四份 JSON Schema 和三份示例。可通过 `python -c "import pathlib, esp_batch_flash.station as s; print(pathlib.Path(s.__file__).parent / 'formats')"` 定位。Schema 用于静态结构检查，内容摘要和跨文件约束由后端复核。
 - 格式依据包括 Espressif 的[固件镜像格式](https://docs.espressif.com/projects/esptool/en/latest/esp32/advanced-topics/firmware-image-format.html)、[应用描述](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html)和[分区表说明](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/partition-tables.html)。
 
+### 工位进度与版本核对
+
+每张工位卡分别显示阶段、百分比和终态。进度按模拟步骤分配，只有后端返回 PASS 才计合格。框内颜色条和移动圆点来自 Pillow 解码后的合成 MJPEG，仅显示当前缩略图。拔出后清除。图片不写入数据库、事件、Excel、CSV 或备份。
+
+双击流水可查看批次、工位、拓扑、ROM 与应用端口、模拟芯片修订、Flash 字节数、PSRAM 字节数、升级前固件、目标固件、重新枚举后确认的固件、计划测试项和执行阶段。升级前版本取自通过回读核验的基础链，初始值 blank 表示模拟空片。失败时未确认的后续观测留空。PSRAM 只在合成相机配置上模拟，不代表真实器件容量。Excel 与 CSV 采用同一行记录，历史库自动增加观测表，旧流水不补造结果。
+
+「预览与导入」会查找同一板型和工程的当前选择，显示两层摘要、固件、基础包、镜像偏移与内容、资源和测试配置差异。已入库时选中一行，点「版本差异」或双击。未设置当前版本时，列表按新增内容展示。命令行也能直接比较两个本地文件。
+
+```sh
+esp-batch-station preview candidate.zip --against current.zip
+```
+
+### 旧包的隔离试运行
+
+标有「旧包 · 仅归档」的候选不能审批或创建试产工单。管理员可以选择「旧包试运行」，输入独立发布记录中的交付摘要，确认目标摘要与板型。也可通过 CLI 显式传入三个核对值。
+
+```sh
+esp-batch-station legacy-check old.zip --digest "$DELIVERY_SHA256" --target "$PACKAGE_SHA256" --board "$BOARD"
+```
+
+单独的全新旧生产包用同一摘要作为 digest 与 target。增量包必须提供完整交付链。试运行复核来源、基础关系、文件摘要、设备布局、固件描述、分区表、修订区间和测试声明，仅在临时内存映射中演练镜像写入和回读。输出逐层版本、源码提交、目标及基础摘要、校验条数和测试摘要。它不运行包内脚本或模型，不创建工位流水，不消耗额度，不签发授权，也不转换或修改原件。布局不受支持或校验失败时仍禁止执行。
+
+### 自定义仿真工装
+
+Python 集成可向 `Station(..., fixture=Fixture(paths, source))` 传入离线工装。导入路径分别为 `esp_batch_flash.station.engine` 和 `esp_batch_flash.station.fixture`。paths 将 S1 至 S8 中启用的工位绑定到不同的模拟物理路径。source(binding, phase) 按时间返回一组组 Endpoint 观测，只应使用合成输入。phase 依次为 rom、app。空快照表示重枚举间隙，最多检查 32 组。允许端口改变，拓扑、只读身份和板型必须一致，应用态还要核对固件版本。同一路径多设备、同一身份多路径或同端口多端点会拦截。客户端和 ZIP 均不能配置回调。可在桌面用「拓扑变化」和「多重枚举」注入故障。
+
 ## 前后端与离线测试
 
 桌面默认使用子进程管道。POSIX 系统可在权限 0700 的私有目录运行单客户端服务，另开终端连接。正常停止服务用 Ctrl+C。异常退出留下套接字时，确认服务已停止后再清理旧的 control.sock。
