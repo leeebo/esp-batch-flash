@@ -65,7 +65,7 @@ def test_find_serial_ports_linux():
     from esp_batch_flash.base import find_serial_ports
     
     # Mock glob to return fake devices
-    with mock.patch('glob.glob') as mock_glob:
+    with mock.patch('glob.glob') as mock_glob, mock.patch('os.path.realpath', side_effect=lambda p: p):
         # Simulate USB devices
         mock_glob.side_effect = lambda pattern: {
             '/dev/ttyUSB*': ['/dev/ttyUSB0', '/dev/ttyUSB1'],

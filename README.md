@@ -11,29 +11,14 @@
 
 ESP Batch Flash is a tool for parallel flashing multiple ESP32 devices simultaneously. It significantly improves efficiency when you need to flash firmware to multiple ESP32/ESP8266 devices at once.
 
+### Offline station (source installation)
 
-```bash
-========================================
-� Flash Task Summary Report
-========================================
-⏱️  Total Time: 0 minutes 14 seconds
-
-� Flash Parameters:
-   - Baud Rate: 2000000
-   - Chip Type: auto
-   - Flash Options: --flash_mode dio --flash_freq 80m --flash_size 2MB
-
-� Binary Files:
-   - 0x0: /home/b/esp/gitlab_master/esp-idf/examples/wifi6_test_unicast/build/bootloader/bootloader.bin (23,024 bytes)
-   - 0x10000: /home/b/esp/gitlab_master/esp-idf/examples/wifi6_test_unicast/build/wifi_station.bin (910,480 bytes)
-   - 0x8000: /home/b/esp/gitlab_master/esp-idf/examples/wifi6_test_unicast/build/partition_table/partition-table.bin (3,072 bytes)
-
-� Total devices: 20
-✅ Success count: 20
-❌ Failed count: 0
-⚠️ Unprocessed count: 0
-========================================
-```
+Install with `python -m pip install ".[station,vision]"` and launch
+`esp-batch-station --root ./practice ui` with Tk. The eight-slot simulator
+uses synthetic devices, a local SQLite archive and optional Excel and MJPEG
+checks. See the [Chinese operator guide](docs/station.zh-CN.md) for packaging,
+permissions, recovery and the JSON Lines service. Hardware access is disabled
+in the station. Use `--mock` for offline runs of the original CLI.
 
 ### Key Features
 
@@ -81,9 +66,9 @@ esp-batch-flash --baud 460800
 
 ESP Batch Flash automatically searches for the flash_args file in the following locations:
 
-1. Script directory
-2. Build directory within the script directory
-3. Subdirectories of the script directory (searching down to a maximum of 2 levels)
+1. Current working directory
+2. Its build directory
+3. Nested project directories
 
 The flash_args file is generated during the ESP-IDF build process and contains flashing parameters and binary file paths.
 
@@ -109,8 +94,8 @@ esp-batch-flash --ports /dev/ttyUSB0,/dev/ttyUSB1,/dev/ttyACM0
 #### Specify Binary Files
 
 ```bash
-# Specify a specific binary file to flash at a specific address
-esp-batch-flash --bin 0x10000:firmware.bin
+# Append an additional image to the flash_args set at a free address
+esp-batch-flash --bin 0x300000:extra.bin
 ```
 
 #### Interactive Selection
@@ -165,7 +150,11 @@ esp-batch-flash --mock --mock-ports 5
 
 ### Log Files
 
-Flash logs for each device are stored in the `log` folder within the script directory.
+Each invocation creates `log/<lot>/<run-id>/` in the working directory.
+Use `--log-dir` and `--lot` to change the location and group. The JSON Lines
+file records terminal results and a summary. All requested ports must match
+exactly. Missing or overlapping images abort the run. The default per-device
+timeout is 600 seconds (`--timeout`).
 
 ### License
 
@@ -179,6 +168,8 @@ Contributions via Pull Requests or Issues are welcome!
 
 <a name="chinese-summary"></a>
 ## 中文摘要
+
+[八工位离线工具操作说明](docs/station.zh-CN.md) · 支持仿真、批次管理、版本回退、异常追溯和 Excel 导出。
 
 ESP Batch Flash 是一个支持批量并行烧录多个 ESP32 设备的工具。主要特点包括：
 

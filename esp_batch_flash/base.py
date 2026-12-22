@@ -18,12 +18,6 @@ IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux" 
 IS_MACOS = platform.system() == "Darwin"
 
-# Import platform-specific modules
-if not IS_WINDOWS:
-    import fcntl
-    import select
-import signal
-from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
 # Determine the operating system
@@ -355,84 +349,43 @@ def find_local_bin_files(script_dir):
     return local_bin_files
 
 
+def validate_images(images):
+    """Validate the complete write set before opening any port."""
+    if not images:
+        raise ValueError("No images specified")
+    ranges = []
+    for address, path in images:
+        if not re.fullmatch(r"(?:0[xX][a-fA-F0-9]+|[0-9]+)", address):
+            raise ValueError(f"Invalid address: {address}")
+        start = int(address, 0)
+        if not os.path.isfile(path):
+            raise ValueError(f"Missing image: {path}")
+        with open(path, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+        if not size or start + size > 2**32:
+            raise ValueError(f"Invalid image size: {path}")
+        ranges.append((start, start + size))
+    ranges.sort()
+    if any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
+        raise ValueError("Overlapping images")
+
+
 def parse_flash_args(flash_args_file, build_path, script_dir):
-    """Parse the flash_args file to get flash options and binary files info"""
-    if not os.path.exists(flash_args_file):
-        print(f"❌ Flash args file not found: {flash_args_file}")
-        sys.exit(1)
-    
-    flash_args_dir = os.path.dirname(flash_args_file)
-    
-    with open(flash_args_file, 'r') as f:
-        lines = f.readlines()
-    
-    # Extract flash options from the first line
-    # Format will be like: "--flash_mode dio --flash_freq 80m --flash_size 2MB"
-    flash_options = []
-    if lines and lines[0].strip():
-        # Convert flash_mode, flash_freq, flash_size to the format expected by esptool
-        options_line = lines[0].strip()
-        options_line = options_line.replace("--flash_mode", "--flash_mode")
-        options_line = options_line.replace("--flash_freq", "--flash_freq")
-        options_line = options_line.replace("--flash_size", "--flash_size")
-        flash_options = options_line.split()
-    
-    binary_files = []
-    
-    for line in lines[1:]:
-        line = line.strip()
-        if line:
-            addr, binary = line.split(' ', 1)
-            
-            # Normalize paths for cross-platform compatibility
-            if IS_WINDOWS:
-                # Convert forward slashes to backslashes for Windows
-                binary = binary.replace('/', '\\')
-            else:
-                # Convert backslashes to forward slashes for Unix
-                binary = binary.replace('\\', '/')
-            
-            # Search order for binary files:
-            # 1. First check in the same directory as flash_args file
-            binary_path = os.path.join(flash_args_dir, binary)
-            if os.path.exists(binary_path):
-                binary_files.append((addr, binary_path))
+    """Resolve exactly the named paths relative to flash_args, never by basename."""
+    root = os.path.dirname(os.path.abspath(flash_args_file))
+    options, images = [], []
+    with open(flash_args_file, encoding="utf-8-sig") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith("#"):
                 continue
-                
-            # 2. Then check in build_path (which might be different from flash_args_dir)
-            if build_path:
-                build_binary_path = os.path.join(build_path, binary)
-                if os.path.exists(build_binary_path):
-                    binary_files.append((addr, build_binary_path))
-                    continue
-            
-            # 3. Check in the subdirectories of flash_args_dir
-            # Split the binary path into components (handle both slash types)
-            binary_components = re.split(r'[/\\]', binary)
-            if len(binary_components) > 1:
-                # Try to find the file in the build directory
-                binary_name = binary_components[-1]
-                try:
-                    possible_paths = glob.glob(os.path.join(flash_args_dir, "**", binary_name), recursive=True)
-                    if possible_paths:
-                        binary_files.append((addr, possible_paths[0]))
-                        print(f"🔍 Found binary file in subdirectory: {os.path.relpath(possible_paths[0], script_dir)}")
-                        continue
-                except Exception as e:
-                    print(f"Warning: Error searching for {binary_name}: {e}")
-            
-            # 4. Check in script directory for files with the same name
-            bin_name = os.path.basename(binary)
-            local_bin_path = os.path.join(script_dir, bin_name)
-            if os.path.exists(local_bin_path):
-                print(f"🔍 Found binary file in script directory: {bin_name}")
-                binary_files.append((addr, local_bin_path))
+            if line.startswith("--") and not images and not options:
+                options = line.split()
                 continue
-                
-            # If we get here, we couldn't find the binary file
-            print(f"⚠️ Warning: Binary file not found: {binary}")
-    
-    return flash_options, binary_files
+            address, name = line.split(None, 1)
+            images.append((address, os.path.join(root, name.replace("\\", "/"))))
+    validate_images(images)
+    return options, images
 
 
 def get_display_name(device):
@@ -453,9 +406,9 @@ def get_display_name(device):
         return os.path.basename(device)
 
 
-def flash_device(device, flash_options, binary_files, log_dir, chip_type='auto', baud_rate=1152000):
+def flash_device(device, flash_options, binary_files, log_dir, chip_type='auto', baud_rate=1152000, timeout=600):
     """Flash a single device using esptool"""
-    device_display_name = get_display_name(device)
+    device_display_name = os.path.basename(device)
     log_file = os.path.join(log_dir, f"flash_{device_display_name}.log")
     
     # Calculate total binary size for progress tracking
@@ -503,116 +456,23 @@ def flash_device(device, flash_options, binary_files, log_dir, chip_type='auto',
             log_file_handle.write(f"Executing: {cmd_str}\n\n")
             log_file_handle.flush()
             
-            # Create the subprocess with pipes
-            if IS_WINDOWS:
-                # Windows approach - can't use real-time progress monitoring
-                # Just update progress periodically based on log file
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    bufsize=1,
-                    universal_newlines=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
-                )
-                
-                # Process output line by line for Windows
-                for line in process.stdout:
-                    log_file_handle.write(line)
-                    log_file_handle.flush()
-                    # Update progress based on line content
-                    FlashProgress.update_progress(device, line, total_binary_size)
-                
-                process.wait()  # Wait for process to complete
-                result = process.returncode
-                
-            else:
-                # Unix approach - use non-blocking reads for real-time progress
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    bufsize=0
-                )
-                
-                # Platform-specific non-blocking IO handling
-                if IS_WINDOWS:
-                    # Windows doesn't support fcntl, so we'll use a simpler approach
-                    # Process output line by line
-                    output_buffer = b""
-                    
-                    while process.poll() is None:
-                        # Read from stdout without blocking
-                        try:
-                            # Use readline with a small timeout
-                            line = process.stdout.readline().decode('utf-8', errors='replace')
-                            if line:
-                                log_file_handle.write(line)
-                                log_file_handle.flush()
-                                FlashProgress.update_progress(device, line, total_binary_size)
-                        except Exception:
-                            # If reading fails, just wait a bit
-                            time.sleep(0.1)
-                    
-                    # Process any remaining output after process ends
+            # Bound the child even when it stops producing output.
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors="replace", creationflags=flags) as process:
+                watchdog = threading.Timer(timeout, process.kill)
+                watchdog.start()
+                try:
                     for line in process.stdout:
-                        line_str = line.decode('utf-8', errors='replace')
-                        log_file_handle.write(line_str)
+                        log_file_handle.write(line)
                         log_file_handle.flush()
-                        FlashProgress.update_progress(device, line_str, total_binary_size)
-                
-                else:
-                    # Unix systems - use fcntl and select for non-blocking IO
-                    fd = process.stdout.fileno()
-                    fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-                    fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-                    
-                    # Process output in real-time for Unix
-                    poll_obj = select.poll()
-                    poll_obj.register(process.stdout, select.POLLIN)
-                    
-                    output_buffer = b""
-                    timeout_ms = 100  # 100ms polling timeout
-                    
-                    while True:
-                        # Check for output
-                        events = poll_obj.poll(timeout_ms)
-                        
-                        if events:
-                            # Data is available to read
-                            try:
-                                chunk = process.stdout.read()
-                                if chunk:
-                                    output_buffer += chunk
-                                    
-                                    # Look for complete lines
-                                    while b'\n' in output_buffer:
-                                        line_end = output_buffer.find(b'\n')
-                                        line = output_buffer[:line_end].decode('utf-8', errors='replace')
-                                        output_buffer = output_buffer[line_end + 1:]
-                                        
-                                        # Process the line
-                                        log_file_handle.write(line + '\n')
-                                        log_file_handle.flush()
-                                        FlashProgress.update_progress(device, line, total_binary_size)
-                                        
-                            except (BlockingIOError, OSError):
-                                # No data available at the moment, wait for next poll
-                                pass
-                                
-                        # Check if the process is still running
-                        if process.poll() is not None:
-                            # Process remaining output buffer
-                            if output_buffer:
-                                line = output_buffer.decode('utf-8', errors='replace')
-                                log_file_handle.write(line)
-                                log_file_handle.flush()
-                                FlashProgress.update_progress(device, line, total_binary_size)
-                            break
-                
-                # Get the process exit code
-                result = process.returncode
-                
+                        FlashProgress.update_progress(device, line, total_binary_size)
+                    result = process.wait()
+                finally:
+                    watchdog.cancel()
+                    if process.poll() is None:
+                        process.kill()
+
         # Handle flash success or failure
         results_dir = os.path.dirname(log_file)
         results_file = os.path.join(results_dir, 'flash_results.txt')
@@ -667,24 +527,7 @@ def find_serial_ports():
                     # On Windows, we want to include all COM ports
                     ports.append(port.device)
         except ImportError:
-            # If pyserial is not available, use alternate methods
-            try:
-                # Use esptool to directly list available COM ports
-                result = subprocess.run([sys.executable, '-m', 'esptool', '--port', 'COM', 'chip_id'], 
-                                      capture_output=True, text=True, check=False)
-                
-                # Try to parse COM port list from error output
-                error_text = result.stderr
-                com_ports = re.findall(r'(COM\d+)', error_text)
-                if com_ports:
-                    ports.extend(com_ports)
-            except:
-                # If esptool method fails, try comprehensive scan of COM ports
-                print("Could not automatically detect COM ports. Attempting manual scan...")
-                for i in range(1, 33):  # Scan COM1 through COM32
-                    port_name = f"COM{i}"
-                    ports.append(port_name)
-                
+            print("pyserial required for COM port discovery")
     elif IS_LINUX:
         # Linux method: Directly search for device files
         # Try two common ESP serial device patterns: /dev/ttyUSB* and /dev/ttyACM*

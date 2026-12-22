@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "checks",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "frames",
+    "changes",
+    "maxBytes"
+  ],
+  "properties": {
+    "frames": {
+      "type": "integer",
+      "minimum": 4,
+      "maximum": 60
+    },
+    "changes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 59
+    },
+    "maxBytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 49152
+    }
+  }
+}

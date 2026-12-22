@@ -153,4 +153,12 @@ dmypy.json
 cython_debug/
 
 # Project specific
-log/ 
+log/
+# Local station state and generated deliveries
+*.db
+*.db-*
+*.sock
+*.zip
+*.xlsx
+*.csv
+*.bin

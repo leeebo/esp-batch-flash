@@ -32,9 +32,12 @@ setup(
         "esptool>=4.0",
         "pyserial>=3.4",
     ],
+    package_data={"esp_batch_flash.station": ["formats/*.json"]},
+    extras_require={"station": ["openpyxl>=3.1"], "vision": ["Pillow>=10"]},
     entry_points={
         "console_scripts": [
             "esp-batch-flash=esp_batch_flash.cli:main",
+            "esp-batch-station=esp_batch_flash.station.__main__:main",
         ],
     },
 ) 

@@ -1,0 +1,16 @@
+{
+  "board": "LAB",
+  "project": "demo",
+  "chip": "esp32c3",
+  "capacity": 4194304,
+  "version": "1.0.0",
+  "notes": "offline",
+  "firmware": "1.0.0",
+  "source": "0000000000000000000000000000000000000000",
+  "images": {
+    "merged": [
+      0,
+      "sample.bin"
+    ]
+  }
+}

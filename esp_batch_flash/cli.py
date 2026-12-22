@@ -9,14 +9,17 @@ import sys
 import time
 import argparse
 import signal
-import threading
+import json
+import re
+import uuid
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from . import __version__
 from .base import (
     IS_WINDOWS, IS_LINUX, IS_MACOS,
     check_dependencies, find_flash_args_file, find_local_bin_files,
-    parse_flash_args, flash_device, find_serial_ports,
+    validate_images, parse_flash_args, flash_device, find_serial_ports,
     FlashProgress, device_progress, progress_output_lock, progress_lock
 )
 
@@ -26,25 +29,24 @@ MAX_PARALLEL = 20
 # Import mock functionality from internal module
 from .mock import get_mock_serial_ports, mock_flash_device
 
-def main():
-    # Check script directory
-    if getattr(sys, 'frozen', False):
-        # If it's a compiled binary
-        script_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        # If it's a Python script
-        script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    
-    # Use current working directory as preferred directory
-    work_dir = os.getcwd()
-    
-    # Create log directory
-    log_dir = os.path.join(script_dir, 'log')
-    os.makedirs(log_dir, exist_ok=True)
-    
-    # Results file path
-    results_file = os.path.join(log_dir, 'flash_results.txt')
+def select_ports(available, requested, windows):
+    def key(port):
+        if windows:
+            return "COM" + port if port.isdecimal() else port.upper()
+        return os.path.normpath(port)
 
+    index = {key(port): port for port in available}
+    names = [key(p.strip()) for p in requested.split(",")]
+    if len(index) != len(available) or len(names) != len(set(names)):
+        raise ValueError("Ambiguous or duplicate port")
+    missing = [name for name in names if name not in index]
+    if missing:
+        raise ValueError(f"Unavailable ports: {missing}")
+    return [index[name] for name in names]
+
+
+def main():
+    work_dir = os.getcwd()
     # Set up window resize handler (for Unix-like systems only)
     if not IS_WINDOWS:
         try:
@@ -78,37 +80,32 @@ def main():
     parser.add_argument('--mock-ports', type=int, default=3, help='Number of mock ports to simulate in mock mode')
     parser.add_argument('--skip-deps-check', action='store_true', help='Skip dependencies check (useful in mock mode)')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    parser.add_argument("--lot", default="manual", help="Log group")
+    parser.add_argument("--log-dir", default="log")
+    parser.add_argument("--timeout", type=int, default=600, help="Per-device timeout (seconds)")
     args = parser.parse_args()
-    
-    # Check dependencies (skip if in mock mode and skip-deps-check is set)
-    if args.mock and args.skip_deps_check:
-        print("Skipping dependency check in mock mode")
-    else:
-        check_dependencies()
-    
-    # Find flash_args file and build path
-    if args.flash_args:
-        # User-specified flash_args file path
-        flash_args_file = args.flash_args
-        if not os.path.exists(flash_args_file):
-            print(f"❌ Specified flash_args file not found: {flash_args_file}")
-            sys.exit(1)
-        # Infer build path from flash_args path
-        build_path = os.path.dirname(flash_args_file)
-        print(f"Using user-specified flash_args file: {flash_args_file}")
-    else:
-        # Only search in current working directory and its subdirectories for flash_args
-        try:
-            flash_args_file, build_path = find_flash_args_file(work_dir)
-            print(f"Using flash_args from current directory: {os.path.relpath(flash_args_file, work_dir)}")
-        except SystemExit:
-            print(f"❌ Could not find flash_args file in current directory or its subdirectories.")
-            print(f"Please run this tool in an ESP-IDF project directory, or use --flash-args option to specify the path.")
-            sys.exit(1)
-    
-    # Parse flash arguments
-    flash_options, binary_files = parse_flash_args(flash_args_file, build_path, script_dir)
-    
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.lot):
+        parser.error("Invalid lot")
+    if min(args.max_parallel, args.baud, args.timeout, args.mock_ports) < 1:
+        parser.error("Expected positive numbers")
+    run = uuid.uuid4().hex
+    log_dir = Path(args.log_dir) / args.lot / run
+    try:
+        log_dir.mkdir(parents=True)
+        events = log_dir / "events.jsonl"
+        events.touch(exist_ok=False)
+        if args.mock and not args.flash_args and not args.bin and not args.scan_bins and not any(
+            (Path(path) / "flash_args").is_file() for path in (".", "build")
+        ):
+            sample = log_dir / "sample.bin"
+            sample.write_bytes(b"offline mock")
+            flash_options, binary_files = [], [("0x0", str(sample))]
+        else:
+            file = args.flash_args or find_flash_args_file(work_dir)[0]
+            flash_options, binary_files = parse_flash_args(file, os.path.dirname(file), work_dir)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
     # If requested, check for bin files in the script directory
     if args.scan_bins:
         # Only search in current working directory for bin files
@@ -132,26 +129,17 @@ def main():
                     if address.strip():
                         binary_files.append((address.strip(), local_bins[idx]))
     
-    # If the user specified a bin file via command line
-    if args.bin:
-        try:
-            addr, bin_file = args.bin.split(':', 1)
-            
-            # Check if absolute path
-            if os.path.isabs(bin_file):
-                bin_path = bin_file
-            else:
-                # Look in current working directory
-                bin_path = os.path.join(work_dir, bin_file)
-            
-            if os.path.exists(bin_path):
-                print(f"Adding user-specified binary: {bin_path} at address {addr}")
-                binary_files.append((addr, bin_path))
-            else:
-                print(f"❌ Specified bin file not found: {bin_path}")
-        except ValueError:
-            print("❌ Invalid bin file format. Use addr:file.bin (e.g. 0x10000:firmware.bin)")
-    
+    try:
+        if args.bin is not None:
+            addr, name = args.bin.split(":", 1)
+            binary_files.append((addr, os.path.abspath(name)))
+        validate_images(binary_files)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    if not args.mock:
+        check_dependencies()
+    print(f"Run logs: {log_dir}")
+
     # Show what will be flashed
     print(f"\nFlash options: {' '.join(flash_options)}")
     print(f"Binary files to flash:")
@@ -174,21 +162,12 @@ def main():
     usb_devices = []
     
     # If specific ports are specified via command line
-    if args.ports:
-        specified_ports = [p.strip() for p in args.ports.split(',') if p.strip()]
-        if IS_WINDOWS:
-            # Add 'COM' prefix if not already present for Windows
-            specified_ports = [p if p.upper().startswith('COM') else f"COM{p}" for p in specified_ports]
-        
-        # Filter to only include ports that actually exist
-        usb_devices = [device for device in all_usb_devices if any(
-            device.endswith(port) or device == port for port in specified_ports)]
-            
-        if not usb_devices:
-            print(f"⚠️  None of the specified ports {specified_ports} were found.")
-            print(f"Available ports: {all_usb_devices}")
-            sys.exit(1)
-    
+    if args.ports is not None:
+        try:
+            usb_devices = select_ports(all_usb_devices, args.ports, IS_WINDOWS)
+        except ValueError as error:
+            parser.error(str(error))
+
     # If interactive mode is enabled
     elif args.interactive:
         print("\nAvailable USB devices:")
@@ -205,14 +184,16 @@ def main():
                 # Parse the selection indices (1-based)
                 indices = [int(idx.strip())-1 for idx in selection.split(',') if idx.strip()]
                 # Get the corresponding devices
-                usb_devices = [all_usb_devices[i] for i in indices if 0 <= i < len(all_usb_devices)]
+                if any(i < 0 or i >= len(all_usb_devices) for i in indices):
+                    raise ValueError
+                usb_devices = [all_usb_devices[i] for i in indices]
             except ValueError:
                 print("Invalid selection. Please enter numbers separated by commas.")
                 sys.exit(1)
         
         if not usb_devices:
             print("No devices selected. Exiting.")
-            sys.exit(0)
+            sys.exit(1)
     
     # If no specific selection method, use all detected devices
     else:
@@ -223,10 +204,9 @@ def main():
         print(f"  - {device}")
     print()
     
-    # Clean up any previous results file and create a new one
-    if os.path.exists(results_file):
-        os.remove(results_file)
-    
+    if len(set(usb_devices)) != len(usb_devices):
+        parser.error("Duplicate selection")
+
     # Process devices in parallel
     print(f"Starting parallel flashing process (max {args.max_parallel} concurrent tasks)...")
     
@@ -250,7 +230,7 @@ def main():
     with ThreadPoolExecutor(max_workers=args.max_parallel) as executor:
         # Submit all tasks - use mock function if in mock mode
         flash_func = mock_flash_device if args.mock else flash_device
-        futures = [executor.submit(flash_func, device, flash_options, binary_files, log_dir, args.chip, args.baud) for device in usb_devices]
+        futures = [executor.submit(flash_func, device, flash_options, binary_files, log_dir, args.chip, args.baud, **({} if args.mock else {"timeout": args.timeout})) for device in usb_devices]
         
         # Monitor and update progress while tasks are running
         all_done = False
@@ -272,32 +252,30 @@ def main():
                 # Move cursor past the progress bars
                 print("\n")
             
-            # Wait for all results and collect them
-            results = [future.result() for future in futures]
-            
-            # Now that progress bars are done, print the success/failure messages
-            success_count = 0
-            failed_count = 0
-            
-            with progress_output_lock:
-                print("\nFlash results:")
-                for device in usb_devices:
-                    if device in device_progress:
-                        if "status" in device_progress[device]:
-                            status = device_progress[device]["status"]
-                            if "✅" in status or "completed" in status.lower() or "resetting" in status.lower():
-                                print(f"✅ Successfully flashed to {device}")
-                                success_count += 1
-                            elif "❌" in status or "error" in status.lower() or "fail" in status.lower():
-                                print(f"❌ Failed to flash to {device} (check {log_dir}/flash_{os.path.basename(device)}.log for details)")
-                                failed_count += 1
-                print()
-            
+            success_count = failed_count = 0
+            print("Flash results:")
+            with events.open("a", encoding="utf-8") as stream:
+                for device, future in zip(usb_devices, futures):
+                    try:
+                        result = future.result()
+                        ok = isinstance(result, tuple) and len(result) == 2 and result[0] is True
+                    except Exception:
+                        ok = False
+                    code = "PASS" if ok else "FAILED"
+                    success_count += int(ok)
+                    failed_count += int(not ok)
+                    print(f"{device}: {code}")
+                    print(json.dumps(dict(lot=args.lot, run=run, port=device, code=code)), file=stream)
+                print(json.dumps(dict(lot=args.lot, run=run, code="SUMMARY",
+                                      passed=success_count, failed=failed_count)), file=stream)
+
         except KeyboardInterrupt:
             print("\n\n⚠️  Interrupted by user! Cancelling tasks...")
             for future in futures:
                 future.cancel()
-            executor.shutdown(wait=False)
+            with events.open("a", encoding="utf-8") as stream:
+                for port in usb_devices:
+                    print(json.dumps(dict(lot=args.lot, run=run, port=port, code="INTERRUPTED")), file=stream)
             sys.exit(1)
     
     # Count total devices

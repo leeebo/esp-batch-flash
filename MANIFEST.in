@@ -1,3 +1,6 @@
 include LICENSE
 include README.md
-include requirements.txt 
+include requirements.txt
+include docs/station.zh-CN.md
+include examples/basic_usage.py
+recursive-include esp_batch_flash/station/formats *.json
