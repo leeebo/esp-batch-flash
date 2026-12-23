@@ -162,3 +162,8 @@ log/
 *.xlsx
 *.csv
 *.bin
+# Local station credentials, deployment profiles and device traces
+admin.key
+hardware.json
+hardware-runs/
+practice/

@@ -7,13 +7,15 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import delivery, report, review
+from . import credentials, delivery, report, review
 from .delivery import label, require
 from .fixture import Fixture
+from .live import Live
 from .simulation import VISION_FAULTS, simulate
 from .store import Store, now
 
-ADMIN = {
+LIVE = {"clear_preview", "usb_scan", "live_plan", "live_start", "camera"}
+ADMIN = LIVE | {
     "import",
     "approve",
     "select",
@@ -65,6 +67,7 @@ class Station:
         self.pool = ThreadPoolExecutor(max_workers=parallel)
         self.parallel = parallel
         self.delay = delay
+        self.live = Live(self)
         self.key = admin_key
         self.admin = False
         self.operator = "operator"
@@ -133,7 +136,11 @@ class Station:
 
     def arm(self, lot, operator):
         label(operator)
-        require(not self.running and not self.armed, "BUSY")
+        require(not self.live.busy and not self.running and not self.armed, "BUSY")
+        require(
+            not self.store.one("SELECT lot FROM hardware_lots WHERE lot=?", lot),
+            "LIVE_ONLY",
+        )
         order = self.store.one("SELECT * FROM lots WHERE lot=? AND closed=0", lot)
         require(order, "UNKNOWN_LOT")
         row, bundle = self.store.load(order["target"])
@@ -155,6 +162,10 @@ class Station:
     def state(self):
         return {
             "admin": self.admin,
+            "live": self.live.state(),
+            "live_lots": self.store.rows(
+                "SELECT * FROM lots JOIN hardware_lots USING(lot) WHERE closed=0"
+            ),
             "armed": self.armed,
             "lot": self.lot,
             "operator": self.operator,
@@ -163,7 +174,9 @@ class Station:
                 k: ({a: b for a, b in v.items() if a != "stop"} if v else None)
                 for k, v in self.slots.items()
             },
-            "lots": self.store.rows("SELECT * FROM lots ORDER BY rowid DESC"),
+            "lots": self.store.rows(
+                "SELECT * FROM lots WHERE lot NOT IN (SELECT lot FROM hardware_lots) ORDER BY rowid DESC"
+            ),
             "packages": self.store.rows("""SELECT p.target,digest,p.board,p.project,version,approved,
               s.target IS NOT NULL AS current FROM packages p LEFT JOIN selections s ON p.target=s.target
               ORDER BY p.rowid DESC"""),
@@ -176,7 +189,9 @@ class Station:
                     require(op in ADMIN | OPERATOR, "UNKNOWN_COMMAND")
                     require(op not in ADMIN or self.admin, "FORBIDDEN")
                     result = self._command(op, args)
-                    if op in ADMIN or op in {
+                    if (
+                        op in ADMIN and op not in {"usb_scan", "clear_preview"}
+                    ) or op in {
                         "arm",
                         "pause",
                         "login",
@@ -221,6 +236,8 @@ class Station:
         return self.lot["lot"] if self.lot else ""
 
     def _command(self, op, args):
+        if op in LIVE:
+            return self.live.command(op, args)
         if op == "state":
             return self.state()
         if op in {"preview", "compare"}:
@@ -245,12 +262,18 @@ class Station:
             )
         if op == "login":
             require(
-                self.key
-                and hmac.compare_digest(self.key.encode(), args["key"].encode()),
+                (
+                    hmac.compare_digest(self.key.encode(), args["key"].encode())
+                    if self.key
+                    else credentials.valid(self.store.root, args["key"])
+                ),
                 "FORBIDDEN",
             )
             self.admin = True
         elif op in ("logout", "disconnect"):
+            self.live.pending = None
+            if not self.live.busy:
+                self.live.status = {}
             self.admin = False
             self.armed = False
         elif op == "pause":
@@ -276,6 +299,12 @@ class Station:
             return self.store.history(**args)
         elif op == "close_lot":
             lot = args["lot"]
+            require(not self.live.busy, "BUSY")
+            if self.store.one("SELECT lot FROM hardware_lots WHERE lot=?", lot):
+                stats = self.store.stats(lot)
+                require(
+                    not stats["unresolved"] and not stats["rework"], "PENDING_ISSUES"
+                )
             require(not (lot == self.current and (self.running or self.armed)), "BUSY")
             require(
                 self.db.execute(
@@ -438,7 +467,8 @@ class Station:
             "INVALID_RETRY",
         )
         last = self.store.one(
-            "SELECT * FROM runs WHERE mac=? ORDER BY id DESC LIMIT 1", mac
+            "SELECT * FROM runs WHERE mac=? AND lot NOT IN (SELECT lot FROM hardware_lots) ORDER BY id DESC LIMIT 1",
+            mac,
         )
         require(
             last
@@ -467,7 +497,8 @@ class Station:
         if self.lot["pilot"] and mac != self.lot["pilot"]:
             return "NOT_PILOT"
         if self.store.one(
-            "SELECT * FROM issues WHERE mac=? AND state IN ('HOLD','SCRAP')", mac
+            "SELECT i.* FROM issues i JOIN runs r ON r.id=i.run WHERE r.mac=? AND i.state IN ('HOLD','SCRAP') AND r.lot NOT IN (SELECT lot FROM hardware_lots)",
+            mac,
         ):
             return "QUARANTINE"
         bound = self.store.one("SELECT sn FROM units WHERE mac=?", mac)
@@ -482,13 +513,14 @@ class Station:
         ):
             return "ALREADY_PASSED"
         prior = self.store.one(
-            "SELECT id,lot,code FROM runs WHERE mac=? ORDER BY id DESC LIMIT 1", mac
+            "SELECT id,lot,code FROM runs WHERE mac=? AND lot NOT IN (SELECT lot FROM hardware_lots) ORDER BY id DESC LIMIT 1",
+            mac,
         )
         if prior and prior["code"] != "PASS" and prior["id"] != item["retry"]:
             return "RETRY_REQUIRED"
         installed = self.store.one(
             """SELECT target FROM runs JOIN lots USING(lot)
-            WHERE mac=? AND code='PASS' ORDER BY id DESC LIMIT 1""",
+            WHERE mac=? AND code='PASS' AND lot NOT IN (SELECT lot FROM hardware_lots) ORDER BY id DESC LIMIT 1""",
             mac,
         )
         if installed and installed["target"] == self.lot["target"]:

@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS selections(
 CREATE TABLE IF NOT EXISTS lots(
  lot TEXT PRIMARY KEY, target TEXT, digest TEXT, version TEXT, board TEXT,
  goal INTEGER, cap INTEGER, closed INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS hardware_lots(lot TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS pilots(lot TEXT PRIMARY KEY,mac TEXT);
 CREATE TABLE IF NOT EXISTS units(mac TEXT PRIMARY KEY, sn TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS runs(
@@ -198,7 +199,7 @@ class Store:
         counts["shippable"] = self.one(
             """SELECT count(*) AS n FROM runs r
           WHERE lot=? AND code='PASS' AND NOT EXISTS
-          (SELECT 1 FROM issues i WHERE i.mac=r.mac AND i.state IN ('HOLD','SCRAP','REWORK'))""",
+          (SELECT 1 FROM issues i JOIN runs q ON q.id=i.run WHERE i.mac=r.mac AND i.state IN ('HOLD','SCRAP','REWORK') AND (q.lot IN (SELECT lot FROM hardware_lots))=(r.lot IN (SELECT lot FROM hardware_lots)))""",
             lot,
         )["n"]
         return counts
@@ -216,7 +217,7 @@ class Store:
 
     def history(self, lot="", query="", offset=0, limit=None):
         runs = self.rows(
-            """SELECT r.*,l.version,l.target,l.digest,i.state,i.note,l.board,
+            """SELECT r.*,CASE WHEN l.lot IN (SELECT lot FROM hardware_lots) THEN 'USB' ELSE 'SIM' END AS mode,l.version,l.target,l.digest,i.state,i.note,l.board,
           o.topology,o.rom_port,o.app_port,o.firmware_before,o.firmware_target,o.firmware_after,
           o.chip,o.revision,o.flash_bytes,o.psram_bytes,o.tests,o.stages
           FROM runs r JOIN lots l ON r.lot=l.lot LEFT JOIN issues i ON i.run=r.id LEFT JOIN observations o ON o.run=r.id

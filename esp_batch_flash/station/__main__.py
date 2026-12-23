@@ -1,4 +1,4 @@
-"""Offline station commands and single-controller JSON Lines service."""
+"""Station commands and single-controller JSON Lines service."""
 
 import argparse
 import json
@@ -71,7 +71,13 @@ def serve(root, parallel, persistent=False):
         if persistent:
             listen(station)
         else:
-            session(station, sys.stdin.buffer, sys.stdout.buffer)
+            # Device libraries print progress to stdout. Reserve the original
+            # stream exclusively for the desktop JSON protocol.
+            from contextlib import redirect_stdout
+
+            writer = sys.stdout.buffer
+            with redirect_stdout(sys.stderr):
+                session(station, sys.stdin.buffer, writer)
     except KeyboardInterrupt:
         pass
     finally:
@@ -80,7 +86,7 @@ def serve(root, parallel, persistent=False):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ESP Batch Flash · offline simulation only"
+        description="ESP Batch Flash · simulation and configured Linux USB stations"
     )
     parser.add_argument(
         "--root", type=Path, default=Path.home() / ".esp-batch-flash" / "simulation"
